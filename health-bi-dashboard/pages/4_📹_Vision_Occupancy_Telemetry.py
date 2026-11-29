@@ -1,6 +1,19 @@
-import streamlit as st
+import os
+import sys
+
 import pandas as pd
 import plotly.express as px
+import streamlit as st
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+VISION_DIR = os.path.join(ROOT_DIR, "vision-patient-counter-poc")
+if os.path.isdir(VISION_DIR) and VISION_DIR not in sys.path:
+    sys.path.insert(0, VISION_DIR)
+
+try:
+    from analytics_aggregator import aggregate_vision_analytics
+except ImportError:
+    aggregate_vision_analytics = None
 
 st.set_page_config(page_title="Vision Telemetry", page_icon="📹", layout="wide")
 
@@ -68,5 +81,25 @@ with c2:
     st.plotly_chart(fig_wait, use_container_width=True)
 
 st.markdown("---")
+if aggregate_vision_analytics is not None:
+    agg = aggregate_vision_analytics()
+    st.subheader("Hourly Footfall & P95 Dwell-Time Distribution")
+    m = agg["overall_metrics"]
+    a1, a2, a3 = st.columns(3)
+    a1.metric("P95 Dwell Time", f"{m['p95_dwell_sec']:.1f}s")
+    a2.metric("Peak Hour Window", m["peak_hour_window"])
+    a3.metric("Congested Windows", len(m["congestion_peak_windows"]))
+    df_hourly = pd.DataFrame(agg["hourly_distribution"])
+    fig_hourly = px.bar(
+        df_hourly,
+        x="hour_label",
+        y=["entries_count", "exits_count"],
+        barmode="group",
+        labels={"hour_label": "Hour Window", "value": "Footfall Count", "variable": "Direction"},
+        template="plotly_white",
+    )
+    st.plotly_chart(fig_hourly, use_container_width=True)
+    st.markdown("---")
+
 st.subheader("Raw Vision Telemetry Audit Stream")
-st.dataframe(df_vis.sort_values(by='timestamp', ascending=False), use_container_width=True)
+st.dataframe(df_vis.sort_values(by='timestamp', ascending=False), width="stretch")

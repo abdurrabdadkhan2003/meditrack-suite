@@ -20,6 +20,7 @@ with st.spinner("Aggregating cross-module metrics..."):
     invoices = api.get_invoices()
     claims = api.get_claims()
     vision_logs = api.get_vision_telemetry()
+    forecast_data = api.get_analytics_forecast()
 
 df_appts = pd.DataFrame(appointments)
 df_inv = pd.DataFrame(invoices)
@@ -88,7 +89,7 @@ with c3:
 st.markdown("---")
 
 # --- One-Click PDF Export ---
-pdf_bytes = generate_executive_pdf_bytes(metrics_summary, alerts)
+pdf_bytes = generate_executive_pdf_bytes(metrics_summary, alerts, forecast_data=forecast_data)
 file_stamp = datetime.now().strftime("%Y%m%d")
 
 st.download_button(
@@ -96,5 +97,6 @@ st.download_button(
     data=pdf_bytes,
     file_name=f"Checklife_Executive_Brief_{file_stamp}.pdf",
     mime="application/pdf",
-    use_container_width=True
+    on_click=lambda: api.log_audit_event("GENERATE_EXEC_PDF", "Compiled Executive SLA Audit PDF Brief"),
+    width="stretch"
 )

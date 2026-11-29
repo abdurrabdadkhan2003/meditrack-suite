@@ -1,4 +1,20 @@
-.PHONY: up down test vision dashboard logs lint
+.PHONY: lint test coverage build up down clean dashboard vision logs
+
+# Run Flake8 linter across repository
+lint:
+	@if [ -f .venv/bin/flake8 ]; then .venv/bin/flake8 .; else flake8 .; fi
+
+# Run the automated pytest suite (prefers .venv if available)
+test:
+	@if [ -f .venv/bin/pytest ]; then .venv/bin/pytest -v; else pytest -v; fi
+
+# Run pytest with code coverage report
+coverage:
+	@if [ -f .venv/bin/pytest ]; then .venv/bin/pytest -v --cov=clinic-ops-api --cov=health-bi-dashboard --cov=vision-patient-counter-poc --cov-report=term-missing; else pytest -v --cov=clinic-ops-api --cov=health-bi-dashboard --cov=vision-patient-counter-poc --cov-report=term-missing; fi
+
+# Build Docker Compose images without starting containers
+build:
+	cd meditrack-platform && (docker compose build 2>/dev/null || docker-compose build)
 
 # Launch the full Dockerized stack (DB + API + Streamlit BI)
 up:
@@ -8,9 +24,12 @@ up:
 down:
 	cd meditrack-platform && (docker compose down 2>/dev/null || docker-compose down)
 
-# Run the automated pytest suite (prefers .venv if available)
-test:
-	@if [ -f .venv/bin/pytest ]; then .venv/bin/pytest -v; else pytest -v; fi
+# Remove Python caches, pytest artifacts, and coverage files
+clean:
+	find . -type d -name "__pycache__" -prune -exec rm -rf {} +
+	find . -type d -name ".pytest_cache" -prune -exec rm -rf {} +
+	rm -rf .coverage htmlcov .mypy_cache
+	find . -type f -name "*.pyc" -delete
 
 # Launch the Streamlit BI Portal locally
 dashboard:
@@ -19,10 +38,6 @@ dashboard:
 # Launch the YOLOv8 Computer Vision pipeline locally
 vision:
 	@if [ -f .venv/bin/python3 ]; then cd vision-patient-counter-poc && ../.venv/bin/python3 main.py; else cd vision-patient-counter-poc && python3 main.py; fi
-
-# Run Flake8 linter
-lint:
-	@if [ -f .venv/bin/flake8 ]; then .venv/bin/flake8 .; else flake8 .; fi
 
 # Stream live container logs
 logs:

@@ -1,5 +1,3 @@
-version: '3.9'
-
 services:
   meditrack-db:
     image: postgres:15-alpine
@@ -19,6 +17,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+      start_period: 5s
     networks:
       - meditrack_net
 
@@ -35,6 +34,18 @@ services:
       DATABASE_URL: postgresql://postgres:postgres@meditrack-db:5432/meditrack_dev
     ports:
       - "8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - meditrack_net
 
@@ -45,16 +56,56 @@ services:
     container_name: meditrack_streamlit_bi
     restart: unless-stopped
     depends_on:
-      - clinic-ops-api
+      clinic-ops-api:
+        condition: service_healthy
     environment:
       API_URL: http://clinic-ops-api:8000
+      VISION_LOG_CSV_PATH: /app/vision_logs/vision_occupancy_log.csv
+    volumes:
+      - vision_logs:/app/vision_logs:ro
     ports:
       - "8501:8501"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - meditrack_net
+
+  vision-tracker:
+    image: python:3.11-slim
+    container_name: meditrack_vision_worker
+    profiles: ["vision"]
+    working_dir: /app
+    depends_on:
+      clinic-ops-api:
+        condition: service_healthy
+    environment:
+      API_URL: http://clinic-ops-api:8000
+      VISION_LOG_CSV_PATH: /app/logs/vision_occupancy_log.csv
+    volumes:
+      - ../vision-patient-counter-poc:/app
+      - vision_logs:/app/logs
+    command:
+      [
+        "sh",
+        "-c",
+        "pip install --no-cache-dir -r requirements.txt && python main.py --headless --sync-interval 10",
+      ]
     networks:
       - meditrack_net
 
 volumes:
   pgdata:
+  vision_logs:
 
 networks:
   meditrack_net:

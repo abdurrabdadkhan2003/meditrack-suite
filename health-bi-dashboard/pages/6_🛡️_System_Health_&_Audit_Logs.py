@@ -84,7 +84,7 @@ filtered_audit = df_audit[
     (df_audit['action'].isin(selected_actions))
 ]
 
-st.dataframe(filtered_audit, use_container_width=True)
+st.dataframe(filtered_audit, width="stretch")
 
 csv_audit = filtered_audit.to_csv(index=False).encode('utf-8')
 st.download_button(
@@ -92,5 +92,5 @@ st.download_button(
     data=csv_audit,
     file_name="meditrack_security_audit_log.csv",
     mime="text/csv",
-    use_container_width=True
+    width="stretch"
 )

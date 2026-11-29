@@ -37,39 +37,45 @@ else:
     filtered_patients = df_patients
 
 st.write(f"Showing **{len(filtered_patients)}** of **{len(df_patients)}** synthetic patient records.")
-st.dataframe(filtered_patients, use_container_width=True)
+st.dataframe(filtered_patients, width="stretch")
 
 st.markdown("---")
 st.subheader("📥 Compliance & Audit CSV Exports")
 
-exp_col1, exp_col2, exp_col3 = st.columns(3)
+if api.is_admin():
+    exp_col1, exp_col2, exp_col3 = st.columns(3)
 
-with exp_col1:
-    csv_patients = filtered_patients.to_csv(index=False).encode('utf-8')
-    st.download_button(
-        label="⬇️ Download Patient Directory (CSV)",
-        data=csv_patients,
-        file_name="meditrack_patients_export.csv",
-        mime="text/csv",
-        use_container_width=True
-    )
+    with exp_col1:
+        csv_patients = filtered_patients.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            label="⬇️ Download Patient Directory (CSV)",
+            data=csv_patients,
+            file_name="meditrack_patients_export.csv",
+            mime="text/csv",
+            on_click=lambda: api.log_audit_event("EXPORT_PATIENT_CSV", "Downloaded compliance patient directory CSV"),
+            width="stretch",
+        )
 
-with exp_col2:
-    csv_appts = df_appts.to_csv(index=False).encode('utf-8')
-    st.download_button(
-        label="⬇️ Download Appointments Log (CSV)",
-        data=csv_appts,
-        file_name="meditrack_appointments_export.csv",
-        mime="text/csv",
-        use_container_width=True
-    )
+    with exp_col2:
+        csv_appts = df_appts.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            label="⬇️ Download Appointments Log (CSV)",
+            data=csv_appts,
+            file_name="meditrack_appointments_export.csv",
+            mime="text/csv",
+            on_click=lambda: api.log_audit_event("EXPORT_APPT_CSV", "Downloaded appointments audit CSV"),
+            width="stretch",
+        )
 
-with exp_col3:
-    csv_inv = df_inv.to_csv(index=False).encode('utf-8')
-    st.download_button(
-        label="⬇️ Download Billing Ledger (CSV)",
-        data=csv_inv,
-        file_name="meditrack_billing_export.csv",
-        mime="text/csv",
-        use_container_width=True
-    )
+    with exp_col3:
+        csv_inv = df_inv.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            label="⬇️ Download Billing Ledger (CSV)",
+            data=csv_inv,
+            file_name="meditrack_billing_export.csv",
+            mime="text/csv",
+            on_click=lambda: api.log_audit_event("EXPORT_BILLING_CSV", "Downloaded billing ledger CSV"),
+            width="stretch",
+        )
+else:
+    st.info("🔒 Bulk compliance CSV exports are restricted to `ADMIN` role accounts.")

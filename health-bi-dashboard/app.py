@@ -26,8 +26,10 @@ if not api.token:
             else:
                 st.error("Invalid credentials. Access denied.")
 else:
-    st.success("✅ Secure connection established with Clinic Ops API.")
-    st.write("Use the sidebar to navigate through the operational dashboards.")
+    role_label = (getattr(api, "role", "admin") or "admin").upper()
+    user_label = getattr(api, "username", None) or "admin_user"
+    st.success(f"✅ Secure connection established as **{user_label}** (`{role_label}`).")
+    st.write("Use the sidebar to navigate through the 9 operational & AI dashboards.")
 
     if st.button("Terminate Session"):
         api.token = None

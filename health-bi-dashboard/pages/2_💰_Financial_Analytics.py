@@ -70,8 +70,31 @@ with c2:
     st.plotly_chart(fig_claims, use_container_width=True)
 
 st.markdown("---")
+st.subheader("⚖️ Claim Adjudication Quick-Action (Admin RBAC)")
+if api.is_admin():
+    pending_claims = df_claims[df_claims["status"].isin(["PENDING", "SUBMITTED"])]
+    if not pending_claims.empty:
+        adj_c1, adj_c2, adj_c3 = st.columns([2, 2, 1])
+        with adj_c1:
+            selected_claim_id = st.selectbox(
+                "Select Pending Claim ID",
+                options=pending_claims["claim_id"].head(25).tolist(),
+            )
+        with adj_c2:
+            target_claim_status = st.selectbox("Adjudication Decision", options=["APPROVED", "REJECTED"])
+        with adj_c3:
+            st.write("")
+            if st.button("Apply Decision", width="stretch"):
+                res = api.update_claim_status(int(selected_claim_id), target_claim_status)
+                st.success(f"Claim #{selected_claim_id} updated to {res.get('status', target_claim_status)}.")
+    else:
+        st.info("No pending or submitted claims require adjudication.")
+else:
+    st.info("🔒 Claim adjudication write-back requires `ADMIN` privileges.")
+
+st.markdown("---")
 st.subheader("Recent High-Value Invoices")
 st.dataframe(
     df_inv.sort_values(by='amount', ascending=False).head(15),
-    use_container_width=True
+    width="stretch"
 )

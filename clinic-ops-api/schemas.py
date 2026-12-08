@@ -1,14 +1,20 @@
 from datetime import date, datetime
 from typing import Dict, List, Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# --- AUTH ---
+class UserProfileResponse(BaseModel):
+    username: str
+    role: str
 
 
 # --- PATIENTS ---
 class PatientBase(BaseModel):
-    first_name: str
-    last_name: str
+    first_name: str = Field(min_length=1, max_length=50)
+    last_name: str = Field(min_length=1, max_length=50)
     date_of_birth: date
-    contact_number: Optional[str] = None
+    contact_number: Optional[str] = Field(default=None, max_length=20)
 
 
 class PatientCreate(PatientBase):
@@ -16,10 +22,10 @@ class PatientCreate(PatientBase):
 
 
 class PatientUpdate(BaseModel):
-    first_name: Optional[str] = None
-    last_name: Optional[str] = None
+    first_name: Optional[str] = Field(default=None, min_length=1, max_length=50)
+    last_name: Optional[str] = Field(default=None, min_length=1, max_length=50)
     date_of_birth: Optional[date] = None
-    contact_number: Optional[str] = None
+    contact_number: Optional[str] = Field(default=None, max_length=20)
 
 
 class PatientResponse(PatientBase):
@@ -53,6 +59,10 @@ class AppointmentBase(BaseModel):
     staff_id: int
     scheduled_time: datetime
     status: str = "SCHEDULED"
+    department: str = "General OPD"
+    lead_time_days: int = Field(default=7, ge=0, le=365)
+    prior_no_show_count: int = Field(default=0, ge=0, le=50)
+    sms_reminder_sent: bool = True
 
 
 class AppointmentCreate(AppointmentBase):
@@ -70,18 +80,24 @@ class AppointmentUpdate(BaseModel):
     status: Optional[str] = None
     staff_id: Optional[int] = None
     scheduled_time: Optional[datetime] = None
+    department: Optional[str] = None
+    sms_reminder_sent: Optional[bool] = None
 
 
 # --- INVOICES ---
 class InvoiceBase(BaseModel):
     patient_id: int
     appointment_id: Optional[int] = None
-    amount: float
+    amount: float = Field(ge=0.0)
     status: str = "ISSUED"
 
 
 class InvoiceCreate(InvoiceBase):
     pass
+
+
+class InvoiceUpdate(BaseModel):
+    status: str
 
 
 class InvoiceResponse(InvoiceBase):
@@ -95,8 +111,8 @@ class InvoiceResponse(InvoiceBase):
 # --- CLAIMS ---
 class ClaimBase(BaseModel):
     invoice_id: int
-    claim_code: str
-    claim_amount: float
+    claim_code: str = Field(min_length=1, max_length=50)
+    claim_amount: float = Field(ge=0.0)
     status: str = "SUBMITTED"
 
 
@@ -116,7 +132,7 @@ class ClaimUpdate(BaseModel):
     status: str
 
 
-# --- STAFF ROSTER (v3.0) ---
+# --- STAFF ROSTER ---
 class StaffMemberRoster(BaseModel):
     staff_id: int
     name: str
@@ -129,6 +145,12 @@ class StaffMemberRoster(BaseModel):
     utilization_rate: float
 
 
+class StaffUpdate(BaseModel):
+    shift: Optional[str] = None
+    shift_status: Optional[str] = None
+    max_capacity: Optional[int] = Field(default=None, ge=1, le=100)
+
+
 class StaffRosterResponse(BaseModel):
     total_staff: int
     on_duty_count: int
@@ -137,7 +159,7 @@ class StaffRosterResponse(BaseModel):
     roster: List[StaffMemberRoster]
 
 
-# --- ANALYTICS FORECAST (v3.0) ---
+# --- ANALYTICS FORECAST ---
 class DailyForecastItem(BaseModel):
     date: str
     day_name: str
@@ -174,9 +196,27 @@ class AnalyticsForecastResponse(BaseModel):
     overbooking_recommendations: List[OverbookingRecommendationItem]
 
 
-# --- AUDIT LOGS (v3.0) ---
+class AnalyticsSummaryResponse(BaseModel):
+    version: str
+    total_patients: int
+    total_appointments: int
+    completed_appointments: int
+    no_show_appointments: int
+    scheduled_appointments: int
+    completion_rate: float
+    no_show_rate: float
+    total_invoices: int
+    paid_revenue: float
+    pending_revenue: float
+    total_claims: int
+    approved_claims: int
+    rejected_claims: int
+    claim_rejection_rate: float
+
+
+# --- AUDIT LOGS ---
 class AuditLogCreate(BaseModel):
-    action: str
+    action: str = Field(min_length=1, max_length=80)
     details: str
     ip_address: Optional[str] = "127.0.0.1"
 
@@ -191,7 +231,22 @@ class AuditLogResponse(BaseModel):
     details: str
 
 
-# --- SYSTEM METRICS SUMMARY (v3.1) ---
+# --- OPERATIONAL TOGGLES ---
+class OperationalTogglePayload(BaseModel):
+    auto_overbook: Optional[bool] = None
+    sms_escalation: Optional[bool] = None
+    float_dispatch: Optional[bool] = None
+
+
+class OperationalTogglesResponse(BaseModel):
+    auto_overbook: bool
+    sms_escalation: bool
+    float_dispatch: bool
+    updated_by: str
+    updated_at: str
+
+
+# --- SYSTEM METRICS SUMMARY ---
 class SystemMetricsSummary(BaseModel):
     version: str
     total_requests: int
@@ -201,7 +256,7 @@ class SystemMetricsSummary(BaseModel):
     db_connected: bool
 
 
-# --- DEEP HEALTH CHECK (v3.0) ---
+# --- DEEP HEALTH CHECK ---
 class DeepHealthResponse(BaseModel):
     status: str
     service: str

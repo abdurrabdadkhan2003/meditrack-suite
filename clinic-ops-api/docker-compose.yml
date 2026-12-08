@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   api:
     build: .
@@ -7,5 +5,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5432/meditrack_dev
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/meditrack_dev}
+      - SECRET_KEY=${SECRET_KEY:-synthetic_dev_secret_key_meditrack}
+      - APP_VERSION=${APP_VERSION:-v3.2-release}
     restart: unless-stopped

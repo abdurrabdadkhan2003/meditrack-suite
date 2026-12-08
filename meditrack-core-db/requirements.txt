@@ -1,4 +1,5 @@
 faker
 psycopg2-binary
 sqlalchemy
+alembic
 pytest

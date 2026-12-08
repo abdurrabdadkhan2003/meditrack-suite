@@ -16,32 +16,43 @@ api = st.session_state.api
 st.title("🔮 Predictive ML & Capacity Forecasting")
 st.markdown(
     "Calibrated `GradientBoostingClassifier` no-show risk scoring, `RandomForestRegressor` "
-    "7-day arrival forecasting with 95% confidence bounds, and overbooking buffer optimization."
+    "multi-day arrival forecasting with 95% confidence bounds, and overbooking buffer optimization."
 )
+
+horizon_days = st.radio("Forecast Horizon", options=[7, 14], horizontal=True)
 
 with st.spinner("Running predictive ML models and syncing API forecast..."):
     live_appts = api.get_appointments()
-    ml_bundle = run_predictive_pipeline(room_capacity=85, live_appointments=live_appts)
-    api_forecast = api.get_analytics_forecast()
+    ml_bundle = run_predictive_pipeline(
+        room_capacity=85,
+        live_appointments=live_appts,
+        horizon_days=horizon_days,
+    )
+    api_forecast = api.get_analytics_forecast(days=horizon_days)
 
 model_metrics = ml_bundle["model_metrics"]
 drift_report = ml_bundle["drift_report"]
-daily_forecast = api_forecast.get("daily_forecast") or ml_bundle["daily_forecast"]
-overbooking_rows = api_forecast.get("overbooking_recommendations") or ml_bundle["overbooking_recommendations"]
+if drift_report["training_mode"] == "LIVE_DB":
+    daily_forecast = ml_bundle["daily_forecast"]
+    overbooking_rows = ml_bundle["overbooking_recommendations"]
+else:
+    daily_forecast = api_forecast.get("daily_forecast") or ml_bundle["daily_forecast"]
+    overbooking_rows = api_forecast.get("overbooking_recommendations") or ml_bundle["overbooking_recommendations"]
+
 actuals_14d = ml_bundle["actuals_14d"]
 scored_appts = ml_bundle["scored_appointments"]
 feature_importances = ml_bundle["feature_importances"]
 
 # --- Row 1: Model Evaluation KPIs ---
-projected_7d_total = sum(int(row["predicted_arrivals"]) for row in daily_forecast)
+projected_total = sum(int(row["predicted_arrivals"]) for row in daily_forecast)
 total_overbook = sum(int(row["recommended_overbook_slots"]) for row in overbooking_rows)
 
 col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("No-Show Classifier ROC-AUC", f"{model_metrics['no_show_roc_auc']:.3f}")
 col2.metric("Brier Calibration Score", f"{drift_report['brier_score']:.3f}", drift_report["calibration_status"])
 col3.metric("Footfall Forecaster MAE", f"{model_metrics['footfall_mae']:.2f} pts/day")
-col4.metric("Projected 7-Day Arrivals", f"{projected_7d_total} Patients")
-col5.metric("Safe 7-Day Overbook Buffer", f"+{total_overbook} Slots")
+col4.metric(f"Projected {horizon_days}-Day Arrivals", f"{projected_total} Patients")
+col5.metric(f"Safe {horizon_days}-Day Overbook Buffer", f"+{total_overbook} Slots")
 
 drift_msg = (
     f"Training Source: `{drift_report['training_mode']}` | "
@@ -54,11 +65,11 @@ else:
 
 st.markdown("---")
 
-# --- Row 2: 14-Day Actual vs 7-Day Forecast + Feature Importances ---
+# --- Row 2: 14-Day Actual vs Multi-Day Forecast + Feature Importances ---
 c1, c2 = st.columns([3, 2])
 
 with c1:
-    st.subheader("14-Day Actuals vs. 7-Day Forecast (95% CI)")
+    st.subheader(f"14-Day Actuals vs. {horizon_days}-Day Forecast (95% CI)")
     df_act = pd.DataFrame(actuals_14d)
     df_fc = pd.DataFrame(daily_forecast)
 
@@ -98,7 +109,7 @@ with c1:
             x=df_fc["date"],
             y=df_fc["predicted_arrivals"],
             mode="lines+markers",
-            name="7-Day Forecast",
+            name=f"{horizon_days}-Day Forecast",
             line=dict(color="#2e7b32", width=2.5, dash="dash"),
         )
     )
@@ -129,7 +140,7 @@ with c2:
 st.markdown("---")
 
 # --- Row 3: Overbooking Buffer Schedule ---
-st.subheader("📅 7-Day Overbooking & Clinician Staffing Recommendations")
+st.subheader(f"📅 {horizon_days}-Day Overbooking & Clinician Staffing Recommendations")
 df_overbook = pd.DataFrame(overbooking_rows)
 df_fc_staff = pd.DataFrame(daily_forecast)[["date", "peak_hour_window", "required_clinicians"]]
 df_merged_plan = df_overbook.merge(df_fc_staff, on="date", how="left")
@@ -149,10 +160,11 @@ with f_col1:
         default=["HIGH", "MEDIUM"],
     )
 with f_col2:
+    dept_options = sorted(df_scored["department"].unique().tolist())
     selected_depts = st.multiselect(
         "Filter by Department",
-        options=sorted(df_scored["department"].unique().tolist()),
-        default=sorted(df_scored["department"].unique().tolist()),
+        options=dept_options,
+        default=dept_options,
     )
 
 filtered_queue = df_scored[
@@ -173,9 +185,12 @@ st.download_button(
 
 st.markdown("---")
 st.subheader("🛠️ Trigger Outreach / Overbooking Action")
+queue_ids = filtered_queue["appointment_id"].dropna().astype(int).tolist()
+fallback_ids = [int(a["appointment_id"]) for a in live_appts[:30]] if live_appts else [5001]
+appt_choices = queue_ids[:30] if queue_ids else fallback_ids
+
 act_c1, act_c2, act_c3 = st.columns([2, 2, 1])
 with act_c1:
-    appt_choices = [int(a["appointment_id"]) for a in live_appts[:30]] if live_appts else [5001]
     target_appt_id = st.selectbox("Target Appointment ID", options=appt_choices)
 with act_c2:
     target_status = st.selectbox("Action / New Status", options=["SCHEDULED", "COMPLETED", "CANCELLED", "NO_SHOW"])
@@ -183,4 +198,8 @@ with act_c3:
     st.write("")
     if st.button("Execute Action", width="stretch"):
         res = api.update_appointment_status(int(target_appt_id), target_status)
-        st.success(f"Appointment #{target_appt_id} synced as {res.get('status', target_status)}.")
+        if "error" in res:
+            st.error(res["error"])
+        else:
+            st.success(f"Appointment #{target_appt_id} synced as {res.get('status', target_status)}.")
+            st.rerun()

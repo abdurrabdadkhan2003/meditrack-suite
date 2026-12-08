@@ -1,10 +1,11 @@
 from collections import deque
 import logging
 import time
+import uuid
+
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 
-# Configure basic logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -16,15 +17,20 @@ REQUEST_LATENCY_MS = deque(maxlen=500)
 
 class RequestLoggingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        start_time = time.time()
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        start_time = time.perf_counter()
         response = await call_next(request)
-        process_time = (time.time() - start_time) * 1000
+        process_time = (time.perf_counter() - start_time) * 1000.0
         REQUEST_LATENCY_MS.append(round(process_time, 2))
-        formatted_process_time = "{0:.2f}".format(process_time)
 
         logger.info(
-            f"Method: {request.method} Path: {request.url.path} "
-            f"Status: {response.status_code} Time: {formatted_process_time}ms"
+            "req_id=%s method=%s path=%s status=%s latency_ms=%.2f",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            process_time,
         )
-        response.headers["X-Process-Time"] = str(process_time)
+        response.headers["X-Process-Time"] = f"{process_time:.2f}"
+        response.headers["X-Request-ID"] = request_id
         return response

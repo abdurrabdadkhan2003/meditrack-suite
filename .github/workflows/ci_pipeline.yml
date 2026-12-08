@@ -22,14 +22,14 @@ jobs:
     - name: Install Linting & Testing Dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install flake8 pytest pytest-cov requests pydantic pydantic-settings fpdf2 pandas plotly streamlit opencv-python-headless numpy scikit-learn scipy fastapi httpx sqlalchemy python-jose[cryptography] passlib[bcrypt] "bcrypt<4.0.0" python-multipart python-dotenv
+        pip install flake8 pytest pytest-cov requests pydantic pydantic-settings fpdf2 pandas plotly streamlit opencv-python-headless numpy scikit-learn scipy fastapi httpx sqlalchemy python-jose[cryptography] passlib[bcrypt] "bcrypt<4.0.0" python-multipart python-dotenv alembic
 
-    - name: Run Syntax & Style Audit (Flake8)
+    - name: Run Syntax, Complexity & Style Audit (Flake8)
       run: |
         flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        flake8 . --count --show-source --statistics
 
-    - name: Execute Automated Unit, AppTest & Integration Suite (Pytest)
+    - name: Execute Automated Unit, Schema, AppTest & Integration Suite (Pytest)
       run: |
         pytest -v
 
@@ -71,9 +71,9 @@ jobs:
         PGPASSWORD: postgres
       run: |
         sudo apt-get update && sudo apt-get install -y postgresql-client
-        for f in meditrack-core-db/schema/*.sql; do
+        for f in $(ls meditrack-core-db/schema/*.sql | sort); do
           echo "Applying $f"
-          psql -h 127.0.0.1 -U postgres -d meditrack_dev -f "$f"
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d meditrack_dev -f "$f"
         done
 
     - name: Boot Clinic Ops API & Run Live E2E Pipeline
@@ -84,7 +84,7 @@ jobs:
       run: |
         cd clinic-ops-api && uvicorn main:app --host 127.0.0.1 --port 8000 &
         API_PID=$!
-        for i in $(seq 1 20); do
+        for i in $(seq 1 25); do
           if curl -fsS http://127.0.0.1:8000/health >/dev/null; then
             break
           fi

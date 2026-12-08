@@ -4,6 +4,11 @@ from typing import Optional
 from fpdf import FPDF
 
 
+def _latin1_safe(value: object) -> str:
+    """Normalizes strings to Latin-1 so core Helvetica PDF fonts never raise encoding errors."""
+    return str(value).encode("latin-1", errors="replace").decode("latin-1")
+
+
 class MeditrackExecutivePDF(FPDF):
 
     def header(self):
@@ -13,16 +18,16 @@ class MeditrackExecutivePDF(FPDF):
             "CHECKLIFE HEALTH CARE SERVICES",
             new_x="LMARGIN",
             new_y="NEXT",
-            align="C"
+            align="C",
         )
 
         self.set_font("Helvetica", "", 10)
         self.cell(
             0, 6,
-            "Meditrack v3.0 Automated Executive Audit & Predictive Telemetry Brief",
+            "Meditrack v3.2 Automated Executive Audit & Predictive Telemetry Brief",
             new_x="LMARGIN",
             new_y="NEXT",
-            align="C"
+            align="C",
         )
 
         self.ln(4)
@@ -34,14 +39,13 @@ class MeditrackExecutivePDF(FPDF):
         self.set_font("Helvetica", "I", 8)
         self.cell(
             0, 10,
-            f"Confidential - Internal Operations | Page {self.page_no()}",
-            align="C"
+            f"Confidential - Internal Operations | Page {self.page_no()}/{{nb}}",
+            align="C",
         )
 
 
 def evaluate_operational_alerts(metrics: dict) -> list:
     """Checks operational, financial, and vision metrics against clinical SLA thresholds."""
-
     alerts = []
 
     if metrics.get("no_show_rate", 0) > 15.0:
@@ -76,15 +80,16 @@ def _resolve_forecast_payload(forecast_data: Optional[dict]) -> dict:
     if forecast_data and forecast_data.get("daily_forecast"):
         return forecast_data
     from ml_forecaster import run_predictive_pipeline
+
     return run_predictive_pipeline()
 
 
 def _render_section_line(pdf: FPDF, text: str) -> None:
-    pdf.cell(0, 6, text, new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6, _latin1_safe(text), new_x="LMARGIN", new_y="NEXT")
 
 
 def _render_forecast_table(pdf: FPDF, forecast_days: list, overbooking_rows: list) -> None:
-    """Renders an embedded 7-day ML forecast and staffing capacity summary table."""
+    """Renders an embedded multi-day ML forecast and staffing capacity summary table."""
     overbook_by_date = {row["date"]: row.get("recommended_overbook_slots", 0) for row in overbooking_rows}
     col_specs = [
         ("Date", 26),
@@ -112,7 +117,7 @@ def _render_forecast_table(pdf: FPDF, forecast_days: list, overbooking_rows: lis
         )
 
     pdf.set_font("Helvetica", "", 9)
-    for day in forecast_days[:7]:
+    for day in forecast_days[:14]:
         date_str = str(day.get("date", ""))
         ci_text = f"{day.get('lower_95', 0)}-{day.get('upper_95', 0)}"
         row_vals = [
@@ -129,7 +134,7 @@ def _render_forecast_table(pdf: FPDF, forecast_days: list, overbooking_rows: lis
             pdf.cell(
                 width,
                 6,
-                val,
+                _latin1_safe(val),
                 border=1,
                 align="C",
                 new_x="LMARGIN" if is_last else "RIGHT",
@@ -141,9 +146,10 @@ def _render_section_5_ml_forecast(pdf: FPDF, forecast_payload: dict) -> None:
     """Adds Section 5 with ML forecast table, no-show risk summary, and staffing advice."""
     pdf.ln(4)
     pdf.set_font("Helvetica", "B", 12)
+    horizon_n = len(forecast_payload.get("daily_forecast", [])) or 7
     pdf.cell(
         0, 8,
-        "5. 7-Day ML Footfall Forecast, No-Show Risk & Staffing Capacity",
+        f"5. {horizon_n}-Day ML Footfall Forecast, No-Show Risk & Staffing Capacity",
         new_x="LMARGIN",
         new_y="NEXT",
     )
@@ -153,7 +159,7 @@ def _render_section_5_ml_forecast(pdf: FPDF, forecast_payload: dict) -> None:
     ns_summary = forecast_payload.get("no_show_summary", {})
     tier_counts = ns_summary.get("tier_counts", {})
 
-    total_7d = sum(int(day.get("predicted_arrivals", 0)) for day in daily_forecast)
+    total_proj = sum(int(day.get("predicted_arrivals", 0)) for day in daily_forecast)
     peak_staff = max([int(day.get("required_clinicians", 2)) for day in daily_forecast], default=2)
     total_overbook = sum(int(row.get("recommended_overbook_slots", 0)) for row in overbooking_rows)
     avg_ns_pct = float(ns_summary.get("avg_no_show_probability", 0.0)) * 100.0
@@ -161,7 +167,7 @@ def _render_section_5_ml_forecast(pdf: FPDF, forecast_payload: dict) -> None:
     pdf.set_font("Helvetica", "", 10)
     _render_section_line(
         pdf,
-        f"   - Projected 7-Day Patient Arrivals: {total_7d} | Peak Clinicians Needed: {peak_staff} (1:18 SLA)",
+        f"   - Projected {horizon_n}-Day Patient Arrivals: {total_proj} | Peak Clinicians Needed: {peak_staff} (1:18 SLA)",
     )
     _render_section_line(
         pdf,
@@ -171,7 +177,7 @@ def _render_section_5_ml_forecast(pdf: FPDF, forecast_payload: dict) -> None:
     )
     _render_section_line(
         pdf,
-        f"   - Recommended 7-Day Safe Overbooking Buffer: +{total_overbook} total slots within room capacity",
+        f"   - Recommended {horizon_n}-Day Safe Overbooking Buffer: +{total_overbook} total slots within room capacity",
     )
     pdf.ln(3)
 
@@ -182,9 +188,11 @@ def _render_section_5_ml_forecast(pdf: FPDF, forecast_payload: dict) -> None:
     pdf.multi_cell(
         0,
         5,
-        "Capacity Recommendation: Maintain minimum 2 clinicians on weekend shifts, allocate "
-        f"up to {peak_staff} active clinicians on peak weekday mornings, and prioritize phone "
-        "confirmation for HIGH-tier no-show appointments.",
+        _latin1_safe(
+            "Capacity Recommendation: Maintain minimum 2 clinicians on weekend shifts, allocate "
+            f"up to {peak_staff} active clinicians on peak weekday mornings, and prioritize phone "
+            "confirmation for HIGH-tier no-show appointments."
+        ),
         new_x="LMARGIN",
         new_y="NEXT",
     )
@@ -196,8 +204,8 @@ def generate_executive_pdf_bytes(
     forecast_data: Optional[dict] = None,
 ) -> bytes:
     """Compiles the executive summary PDF and returns raw bytes for Streamlit download."""
-
     pdf = MeditrackExecutivePDF()
+    pdf.alias_nb_pages()
     pdf.add_page()
 
     pdf.set_font("Helvetica", "", 10)
@@ -239,10 +247,10 @@ def generate_executive_pdf_bytes(
     _render_section_line(pdf, "4. Automated SLA & Threshold Audit Alerts")
     pdf.set_font("Helvetica", "", 10)
     for alert in alerts:
-        pdf.multi_cell(0, 6, f"   * {alert}", new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, 6, _latin1_safe(f"   * {alert}"), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(1)
 
-    # Section 5: 7-Day ML Footfall Forecast, High-Risk No-Show & Staffing Capacity
+    # Section 5: Multi-Day ML Footfall Forecast, High-Risk No-Show & Staffing Capacity
     forecast_payload = _resolve_forecast_payload(forecast_data)
     _render_section_5_ml_forecast(pdf, forecast_payload)
 

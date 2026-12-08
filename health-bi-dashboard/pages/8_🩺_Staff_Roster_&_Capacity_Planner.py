@@ -21,8 +21,13 @@ st.markdown(
 
 with st.spinner("Loading clinician shift roster..."):
     roster_payload = api.get_staff_roster()
+    forecast_payload = api.get_analytics_forecast(days=7)
 
 roster = roster_payload.get("roster", [])
+if not roster:
+    st.info("No clinician roster records available.")
+    st.stop()
+
 df_roster = pd.DataFrame(roster)
 
 # --- Row 1: Top-Level Staffing KPIs ---
@@ -87,6 +92,14 @@ st.markdown("---")
 
 # --- Row 3: Interactive What-If Surge & Shift Simulator ---
 st.subheader("⚡ What-If Surge & Shift Simulator")
+fc_days = forecast_payload.get("daily_forecast", [])
+forecast_avg_load = (
+    int(round(sum(int(d["predicted_arrivals"]) for d in fc_days) / len(fc_days)))
+    if fc_days
+    else 95
+)
+baseline_demand = max(72, forecast_avg_load)
+
 sim_c1, sim_c2 = st.columns(2)
 with sim_c1:
     surge_pct = st.slider(
@@ -109,12 +122,12 @@ sim_result = simulate_surge_capacity(
     roster=roster,
     surge_pct=surge_pct,
     absent_clinicians=absent_count,
-    baseline_daily_patients=115,
+    baseline_daily_patients=baseline_demand,
     patients_per_clinician=18,
 )
 
 s1, s2, s3, s4 = st.columns(4)
-s1.metric("Projected Patient Load", f"{sim_result['projected_patient_demand']} pts")
+s1.metric("Projected Patient Load", f"{sim_result['projected_patient_demand']} pts", f"Base: {baseline_demand}")
 s2.metric("Available Clinicians", sim_result["available_clinicians"])
 s3.metric("Required Clinicians (1:18)", sim_result["required_clinicians"])
 s4.metric("Net Staffing Balance", f"{sim_result['staffing_gap']:+d}")
@@ -134,6 +147,29 @@ else:
         f"✅ CAPACITY NOMINAL: Staffing surplus of +{sim_result['staffing_gap']} clinicians "
         f"satisfies +{surge_pct}% surge load."
     )
+
+st.markdown("---")
+st.subheader("🛠️ Shift Roster Assignment (Admin RBAC)")
+if api.is_admin():
+    ed_c1, ed_c2, ed_c3, ed_c4 = st.columns([2, 1, 1, 1])
+    staff_map = {f"#{m['staff_id']} {m['name']} ({m['department']})": m["staff_id"] for m in roster}
+    selected_label = ed_c1.selectbox("Clinician", options=list(staff_map.keys()))
+    new_shift = ed_c2.selectbox("Shift Window", options=["Morning", "Afternoon", "Evening"])
+    new_status = ed_c3.selectbox("Duty Status", options=["ON_DUTY", "ON_CALL", "OFF_SHIFT"])
+    ed_c4.write("")
+    if ed_c4.button("Update Shift", width="stretch"):
+        res = api.update_staff_member(
+            staff_id=int(staff_map[selected_label]),
+            shift=new_shift,
+            shift_status=new_status,
+        )
+        if "error" in res:
+            st.error(res["error"])
+        else:
+            st.success("Clinician shift assignment updated.")
+            st.rerun()
+else:
+    st.info("🔒 Shift roster edits require `ADMIN` privileges.")
 
 st.markdown("---")
 st.subheader("📋 Full Clinician Shift Roster")

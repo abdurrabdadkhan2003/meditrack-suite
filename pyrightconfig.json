@@ -1,0 +1,19 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.9",
+  "typeCheckingMode": "basic",
+  "extraPaths": [
+    "clinic-ops-api",
+    "health-bi-dashboard",
+    "vision-patient-counter-poc",
+    "meditrack-core-db"
+  ],
+  "exclude": [
+    ".venv",
+    "**/__pycache__",
+    "**/.pytest_cache"
+  ],
+  "reportMissingImports": "error",
+  "reportMissingTypeStubs": "none"
+}

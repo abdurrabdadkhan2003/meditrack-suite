@@ -1,29 +1,42 @@
+from datetime import datetime, timedelta
 import os
 import random
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-import requests
 from dotenv import load_dotenv
+import requests
 
 load_dotenv()
 
+APP_VERSION = os.getenv("APP_VERSION", "v3.2-release")
+
+
 class MeditrackAPIClient:
     def __init__(self):
-        self.base_url = os.getenv("API_URL", "http://localhost:8000")
-        self.token = None
-        self.username = None
-        self.role = "staff"
-        self._claim_overrides = {}
-        self._appt_overrides = {}
-        self._local_audit_events = []
+        self.base_url = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+        self.token: Optional[str] = None
+        self.username: Optional[str] = None
+        self.role: str = "staff"
+        self._claim_overrides: Dict[int, str] = {}
+        self._invoice_overrides: Dict[int, str] = {}
+        self._appt_overrides: Dict[int, str] = {}
+        self._staff_overrides: Dict[int, Dict[str, Any]] = {}
+        self._extra_patients: List[dict] = []
+        self._local_audit_events: List[dict] = []
+        self._local_toggles: Dict[str, Any] = {
+            "auto_overbook": True,
+            "sms_escalation": True,
+            "float_dispatch": False,
+            "updated_by": "system",
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
-    def login(self, username, password):
+    def login(self, username: str, password: str) -> bool:
         try:
             response = requests.post(
                 f"{self.base_url}/login",
                 data={"username": username, "password": password},
-                timeout=3
+                timeout=3,
             )
             if response.status_code == 200:
                 payload = response.json()
@@ -31,11 +44,12 @@ class MeditrackAPIClient:
                 self.username = payload.get("username", username)
                 self.role = payload.get("role", "admin" if username == "admin_user" else "staff")
                 return True
+            return False
         except requests.exceptions.RequestException:
-            # Offline synthetic fallback mode if local API container is asleep
             offline_users = {
                 "admin_user": ("admin123", "admin"),
                 "staff_user": ("staff123", "staff"),
+                "clinician_user": ("clinician123", "clinician"),
             }
             if username in offline_users and password == offline_users[username][0]:
                 self.token = "offline_synthetic_dev_token"
@@ -44,197 +58,242 @@ class MeditrackAPIClient:
                 return True
         return False
 
+    def logout(self) -> None:
+        self.token = None
+        self.username = None
+        self.role = "staff"
+
     def is_admin(self) -> bool:
         return (self.role or "").lower() == "admin"
 
-    def _get_headers(self):
+    def _get_headers(self) -> Dict[str, str]:
         if not self.token:
             return {}
         return {"Authorization": f"Bearer {self.token}"}
 
-    def get_patients(self):
+    def _get_paginated(self, path: str, extra_params: Optional[dict] = None, page_size: int = 1000) -> Optional[List[dict]]:
+        """Fetches full collection from a paginated FastAPI endpoint, returning None when offline."""
+        records: List[dict] = []
+        skip = 0
         try:
-            response = requests.get(
+            while True:
+                params: Dict[str, Any] = {"skip": skip, "limit": page_size}
+                if extra_params:
+                    params.update(extra_params)
+                resp = requests.get(
+                    f"{self.base_url}{path}",
+                    headers=self._get_headers(),
+                    params=params,
+                    timeout=3,
+                )
+                if resp.status_code != 200:
+                    return None
+                batch = resp.json()
+                records.extend(batch)
+                if len(batch) < page_size:
+                    return records
+                skip += page_size
+        except requests.exceptions.RequestException:
+            return None
+
+    def get_patients(self) -> List[dict]:
+        live = self._get_paginated("/patients")
+        if live is not None:
+            return live
+        return self._generate_fallback_patients() + list(self._extra_patients)
+
+    def create_patient(
+        self,
+        first_name: str,
+        last_name: str,
+        date_of_birth: str,
+        contact_number: Optional[str] = None,
+    ) -> dict:
+        payload = {
+            "first_name": first_name,
+            "last_name": last_name,
+            "date_of_birth": date_of_birth,
+            "contact_number": contact_number,
+        }
+        try:
+            resp = requests.post(
                 f"{self.base_url}/patients",
                 headers=self._get_headers(),
-                params={"limit": 500},
+                json=payload,
                 timeout=3,
             )
-            if response.status_code == 200:
-                return response.json()
+            if resp.status_code == 201:
+                return resp.json()
+            return {"error": resp.json().get("detail", "Validation failed"), "status_code": resp.status_code}
         except requests.exceptions.RequestException:
-            pass
-        return self._generate_fallback_patients()
+            new_id = 201 + len(self._extra_patients)
+            record = {
+                "patient_id": new_id,
+                **payload,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._extra_patients.append(record)
+            self.log_audit_event("CREATE_PATIENT", f"Registered patient #{new_id} ({first_name} {last_name})")
+            return record
 
-    def get_appointments(self):
-        try:
-            response = requests.get(
-                f"{self.base_url}/appointments",
-                headers=self._get_headers(),
-                params={"limit": 500},
-                timeout=3,
-            )
-            if response.status_code == 200:
-                return response.json()
-        except requests.exceptions.RequestException:
-            pass
+    def get_appointments(self) -> List[dict]:
+        live = self._get_paginated("/appointments")
+        if live is not None:
+            return live
         appts = self._generate_fallback_appointments()
         for row in appts:
             if row["appointment_id"] in self._appt_overrides:
                 row["status"] = self._appt_overrides[row["appointment_id"]]
         return appts
 
-    def get_visits(self, reason_for_visit: Optional[str] = None):
-        params: Dict[str, Any] = {"limit": 500}
-        if reason_for_visit:
-            params["reason_for_visit"] = reason_for_visit
-        try:
-            response = requests.get(
-                f"{self.base_url}/visits",
-                headers=self._get_headers(),
-                params=params,
-                timeout=3,
-            )
-            if response.status_code == 200:
-                return response.json()
-        except requests.exceptions.RequestException:
-            pass
-        return []
+    def get_visits(self, reason_for_visit: Optional[str] = None) -> List[dict]:
+        extra = {"reason_for_visit": reason_for_visit} if reason_for_visit else None
+        live = self._get_paginated("/visits", extra_params=extra)
+        return live if live is not None else []
 
-    def get_invoices(self):
-        try:
-            response = requests.get(
-                f"{self.base_url}/invoices",
-                headers=self._get_headers(),
-                params={"limit": 500},
-                timeout=2,
-            )
-            if response.status_code == 200:
-                return response.json()
-        except requests.exceptions.RequestException:
-            pass
+    def get_invoices(self) -> List[dict]:
+        live = self._get_paginated("/invoices")
+        if live is not None:
+            return live
 
-        random.seed(42)
-        statuses = ['PAID', 'PAID', 'PAID', 'ISSUED', 'CANCELLED']
+        rng = random.Random(42)
+        statuses = ["PAID", "PAID", "PAID", "ISSUED", "CANCELLED"]
         invoices = []
-        base_date = datetime.now()
-        for i in range(1, 401):
-            dt = base_date - timedelta(days=random.randint(0, 90))
-            invoices.append({
-                "invoice_id": i,
-                "patient_id": random.randint(1, 200),
-                "appointment_id": random.randint(1, 300),
-                "amount": round(random.uniform(50.0, 750.0), 2),
-                "status": random.choice(statuses),
-                "issued_date": dt.strftime("%Y-%m-%d %H:%M:%S")
-            })
+        base_date = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+        for i in range(1, 421):
+            dt = base_date - timedelta(days=rng.randint(0, 75))
+            st = self._invoice_overrides.get(i, rng.choice(statuses))
+            invoices.append(
+                {
+                    "invoice_id": i,
+                    "patient_id": rng.randint(1, 200),
+                    "appointment_id": rng.randint(1, 450),
+                    "amount": round(rng.uniform(50.0, 750.0), 2),
+                    "status": st,
+                    "issued_date": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
         return invoices
 
-    def get_claims(self):
-        try:
-            response = requests.get(
-                f"{self.base_url}/claims",
-                headers=self._get_headers(),
-                params={"limit": 500},
-                timeout=2,
-            )
-            if response.status_code == 200:
-                return response.json()
-        except requests.exceptions.RequestException:
-            pass
+    def get_claims(self) -> List[dict]:
+        live = self._get_paginated("/claims")
+        if live is not None:
+            return live
 
-        random.seed(101)
-        statuses = ['APPROVED', 'APPROVED', 'PENDING', 'SUBMITTED', 'REJECTED']
-        codes = ['CONSULT-001', 'LAB-DENTAL-02', 'DIAG-PANEL-04', 'PROC-BASIC-11']
+        rng = random.Random(101)
+        statuses = ["APPROVED"] * 6 + ["PENDING"] * 2 + ["SUBMITTED", "REJECTED"]
+        codes = ["CONSULT-001", "LAB-DENTAL-02", "DIAG-PANEL-04", "PROC-BASIC-11"]
         claims = []
-        base_date = datetime.now()
-        for c_id in range(1, 251):
-            dt = base_date - timedelta(days=random.randint(0, 90))
-            claims.append({
-                "claim_id": c_id,
-                "invoice_id": random.randint(1, 400),
-                "claim_code": random.choice(codes),
-                "claim_amount": round(random.uniform(40.0, 500.0), 2),
-                "status": self._claim_overrides.get(c_id, random.choice(statuses)),
-                "submission_date": dt.strftime("%Y-%m-%d %H:%M:%S")
-            })
+        base_date = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+        for c_id in range(1, 261):
+            dt = base_date - timedelta(days=rng.randint(0, 75))
+            claims.append(
+                {
+                    "claim_id": c_id,
+                    "invoice_id": rng.randint(1, 420),
+                    "claim_code": rng.choice(codes),
+                    "claim_amount": round(rng.uniform(40.0, 500.0), 2),
+                    "status": self._claim_overrides.get(c_id, rng.choice(statuses)),
+                    "submission_date": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
         return claims
 
-    def _generate_fallback_patients(self):
-        random.seed(42)
+    def _generate_fallback_patients(self) -> List[dict]:
+        rng = random.Random(42)
         first_names = ["Aarav", "Vivaan", "Aditya", "Vihaan", "Arjun", "Sai", "Riya", "Aadhya", "Ananya", "Diya"]
         last_names = ["Sharma", "Verma", "Patel", "Reddy", "Nair", "Iyer", "Khan", "Rao", "Das", "Joshi"]
+        base_dt = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0)
         patients = []
         for i in range(1, 201):
-            patients.append({
-                "patient_id": i,
-                "first_name": random.choice(first_names),
-                "last_name": random.choice(last_names),
-                "date_of_birth": f"{random.randint(1960, 2005)}-{random.randint(1,12):02d}-{random.randint(1,28):02d}",
-                "contact_number": f"+91-98{random.randint(10000000, 99999999)}",
-                "created_at": (datetime.now() - timedelta(days=random.randint(1, 180))).strftime("%Y-%m-%d %H:%M:%S")
-            })
+            patients.append(
+                {
+                    "patient_id": i,
+                    "first_name": rng.choice(first_names),
+                    "last_name": rng.choice(last_names),
+                    "date_of_birth": f"{rng.randint(1960, 2005)}-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}",
+                    "contact_number": f"+91-98{10000000 + i:08d}",
+                    "created_at": (base_dt - timedelta(days=rng.randint(1, 180))).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
         return patients
 
-    def _generate_fallback_appointments(self):
-        random.seed(42)
-        statuses = ["COMPLETED", "COMPLETED", "SCHEDULED", "NO_SHOW", "CANCELLED"]
+    def _generate_fallback_appointments(self) -> List[dict]:
+        rng = random.Random(42)
+        depts = ["General OPD", "Dental", "Diagnostics", "Pharmacy"]
+        statuses = ["COMPLETED"] * 7 + ["NO_SHOW", "CANCELLED"]
+        base_dt = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0)
         appts = []
-        for i in range(1, 301):
-            appts.append({
-                "appointment_id": i,
-                "patient_id": random.randint(1, 200),
-                "staff_id": random.randint(1, 10),
-                "scheduled_time": (datetime.now() - timedelta(days=random.randint(0, 14))).strftime("%Y-%m-%d %H:%M:%S"),
-                "status": random.choice(statuses)
-            })
+        for i in range(1, 521):
+            is_upcoming = i > 400
+            day_off = rng.randint(1, 14) if is_upcoming else -rng.randint(0, 60)
+            hour = rng.randint(8, 17)
+            dt = (base_dt + timedelta(days=day_off)).replace(hour=hour, minute=rng.choice([0, 15, 30, 45]))
+            appts.append(
+                {
+                    "appointment_id": i,
+                    "patient_id": rng.randint(1, 200),
+                    "staff_id": rng.randint(1, 12),
+                    "scheduled_time": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    "status": "SCHEDULED" if is_upcoming else rng.choice(statuses),
+                    "department": rng.choice(depts),
+                    "lead_time_days": rng.randint(1, 40),
+                    "prior_no_show_count": rng.choice([0, 0, 1, 1, 2, 3, 4]),
+                    "sms_reminder_sent": rng.random() < 0.68,
+                }
+            )
         return appts
-    def get_vision_telemetry(self):
+
+    def get_vision_telemetry(self) -> List[dict]:
         """Fetches and parses YOLOv8 waiting room telemetry from the Visits endpoint."""
         vision_logs = self.get_visits(reason_for_visit="VISION_AUTO_TELEMETRY")
 
         parsed_data = []
         for v in vision_logs:
             try:
-                # Format: "Entries:12 | Exits:8 | Occ:4 | AvgWait:42.5s"
                 notes = v.get("notes", "")
                 parts = {p.split(":")[0].strip(): p.split(":")[1].strip() for p in notes.split("|")}
-                parsed_data.append({
-                    "timestamp": v.get("visit_date"),
-                    "entries": int(parts.get("Entries", 0)),
-                    "exits": int(parts.get("Exits", 0)),
-                    "occupancy": int(parts.get("Occ", 0)),
-                    "avg_wait_sec": float(parts.get("AvgWait", "0").replace("s", ""))
-                })
+                parsed_data.append(
+                    {
+                        "timestamp": v.get("visit_date"),
+                        "entries": int(parts.get("Entries", 0)),
+                        "exits": int(parts.get("Exits", 0)),
+                        "occupancy": int(parts.get("Occ", 0)),
+                        "avg_wait_sec": float(parts.get("AvgWait", "0").replace("s", "")),
+                    }
+                )
             except Exception:
                 continue
 
         if parsed_data:
             return parsed_data
 
-        # Synthetic fallback if live camera stream hasn't pushed records yet
-        random.seed(77)
-        base_time = datetime.now() - timedelta(hours=4)
-        entries, exits = 0, 0
+        # Synthetic 14-day multi-hour fallback when offline
+        rng = random.Random(77)
+        today = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
         fallback_logs = []
-        for i in range(24):
-            t = base_time + timedelta(minutes=i * 10)
-            new_in = random.randint(1, 5)
-            new_out = random.randint(0, 4)
-            entries += new_in
-            exits = min(entries, exits + new_out)
-            occ = max(0, min(18, entries - exits))
-            fallback_logs.append({
-                "timestamp": t.strftime("%Y-%m-%d %H:%M:%S"),
-                "entries": entries,
-                "exits": exits,
-                "occupancy": occ,
-                "avg_wait_sec": round(random.uniform(25.0, 95.0) if occ > 0 else 0.0, 1)
-            })
+        for day_offset in range(13, -1, -1):
+            day_base = today - timedelta(days=day_offset)
+            entries, exits = 0, 0
+            for step in range(10):
+                t = day_base + timedelta(hours=step)
+                is_peak = step in (2, 3, 4, 7, 8)
+                entries += rng.randint(4, 9) if is_peak else rng.randint(2, 5)
+                exits = min(entries, exits + rng.randint(2, 7))
+                occ = max(1, min(18, (entries - exits) % 15 + (4 if is_peak else 1)))
+                wait_s = round(rng.uniform(36.0, 56.0) if is_peak else rng.uniform(18.0, 38.0), 1)
+                fallback_logs.append(
+                    {
+                        "timestamp": t.strftime("%Y-%m-%d %H:%M:%S"),
+                        "entries": entries,
+                        "exits": exits,
+                        "occupancy": occ,
+                        "avg_wait_sec": wait_s,
+                    }
+                )
         return fallback_logs
 
-    def get_system_health(self):
-        """Pings the FastAPI backend to measure live latency and service status."""
+    def get_system_health(self) -> dict:
         deep = self.get_deep_health()
         return {
             "api_status": "ONLINE" if deep.get("status") == "ONLINE" else "STANDALONE_MODE",
@@ -242,11 +301,10 @@ class MeditrackAPIClient:
             "vision_node": "STREAMING (YOLOv8n MPS)" if deep.get("status") == "ONLINE" else "BUFFERED_TELEMETRY",
             "latency_ms": deep.get("api_latency_ms", deep.get("db_latency_ms", 15.0)),
             "uptime_pct": 99.98 if deep.get("status") == "ONLINE" else 99.95,
-            "version": deep.get("version", "v3.0-release"),
+            "version": deep.get("version", APP_VERSION),
         }
 
-    def get_deep_health(self):
-        """Calls JWT-protected /health/deep endpoint with standalone synthetic fallback."""
+    def get_deep_health(self) -> dict:
         start_time = datetime.now()
         try:
             response = requests.get(
@@ -262,12 +320,12 @@ class MeditrackAPIClient:
         except requests.exceptions.RequestException:
             pass
 
-        random.seed(int(datetime.now().timestamp()) // 60)
-        synth_latency = round(random.uniform(11.4, 24.8), 2)
+        rng = random.Random(int(datetime.now().timestamp()) // 60)
+        synth_latency = round(rng.uniform(11.4, 24.8), 2)
         return {
             "status": "STANDALONE_MODE",
             "service": "clinic-ops-api",
-            "version": "v3.0-release",
+            "version": APP_VERSION,
             "db_status": "SYNTHETIC_REPLICA_ACTIVE",
             "db_latency_ms": round(synth_latency * 0.45, 2),
             "api_latency_ms": synth_latency,
@@ -284,8 +342,7 @@ class MeditrackAPIClient:
         self,
         department: Optional[str] = None,
         shift_status: Optional[str] = None,
-    ):
-        """Fetches clinician shift roster from /staff/roster with synthetic fallback."""
+    ) -> dict:
         params: Dict[str, Any] = {}
         if department:
             params["department"] = department
@@ -303,13 +360,56 @@ class MeditrackAPIClient:
         except requests.exceptions.RequestException:
             pass
 
-        return self._generate_fallback_staff_roster(department=department, shift_status=shift_status)
+        payload = self._generate_fallback_staff_roster(department=department, shift_status=shift_status)
+        if self._staff_overrides:
+            for member in payload["roster"]:
+                if member["staff_id"] in self._staff_overrides:
+                    member.update(self._staff_overrides[member["staff_id"]])
+                    cap = max(1, int(member["max_capacity"]))
+                    member["utilization_rate"] = round(min(100.0, (member["assigned_patients"] / cap) * 100.0), 1)
+            on_duty = [m for m in payload["roster"] if m["shift_status"] == "ON_DUTY"]
+            payload["on_duty_count"] = len(on_duty)
+            payload["avg_utilization_rate"] = (
+                round(sum(m["utilization_rate"] for m in on_duty) / len(on_duty), 1) if on_duty else 0.0
+            )
+        return payload
+
+    def update_staff_member(
+        self,
+        staff_id: int,
+        shift: Optional[str] = None,
+        shift_status: Optional[str] = None,
+        max_capacity: Optional[int] = None,
+    ) -> dict:
+        if not self.is_admin():
+            return {"error": "Admin privileges required", "status": "FORBIDDEN"}
+        body: Dict[str, Any] = {}
+        if shift:
+            body["shift"] = shift
+        if shift_status:
+            body["shift_status"] = shift_status
+        if max_capacity is not None:
+            body["max_capacity"] = int(max_capacity)
+        try:
+            resp = requests.patch(
+                f"{self.base_url}/staff/{staff_id}",
+                headers=self._get_headers(),
+                json=body,
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+            return {"error": resp.json().get("detail", "Update failed"), "status": "ERROR"}
+        except requests.exceptions.RequestException:
+            self._staff_overrides[int(staff_id)] = body
+            self.log_audit_event("UPDATE_STAFF_ROSTER", f"Updated clinician #{staff_id} ({body})")
+            return {"staff_id": int(staff_id), **body, "mode": "STANDALONE_FALLBACK"}
 
     @staticmethod
     def _generate_fallback_staff_roster(
         department: Optional[str] = None,
         shift_status: Optional[str] = None,
-    ):
+    ) -> dict:
         staff_specs = [
             (1, "Dr. Ayesha Rahman", "Senior Physician", "General OPD", "Morning", "ON_DUTY", 16, 18),
             (2, "Dr. Vikram Rao", "General Practitioner", "General OPD", "Morning", "ON_DUTY", 15, 18),
@@ -359,12 +459,13 @@ class MeditrackAPIClient:
             "roster": roster,
         }
 
-    def get_analytics_forecast(self):
-        """Fetches 7-day forecast, no-show summary, and overbooking buffers from API or ML fallback."""
+    def get_analytics_forecast(self, days: int = 7) -> dict:
+        """Fetches 7-to-14-day forecast, no-show summary, and overbooking buffers from API or ML fallback."""
         try:
             response = requests.get(
                 f"{self.base_url}/analytics/forecast",
                 headers=self._get_headers(),
+                params={"days": days},
                 timeout=3,
             )
             if response.status_code == 200:
@@ -373,17 +474,61 @@ class MeditrackAPIClient:
             pass
 
         from ml_forecaster import run_predictive_pipeline
-        pipeline_out = run_predictive_pipeline()
+
+        pipeline_out = run_predictive_pipeline(horizon_days=days)
         pipeline_out["generated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        pipeline_out["model_version"] = "v3.0-release"
+        pipeline_out["model_version"] = APP_VERSION
         return pipeline_out
+
+    def get_analytics_summary(self) -> Optional[dict]:
+        try:
+            resp = requests.get(
+                f"{self.base_url}/analytics/summary",
+                headers=self._get_headers(),
+                timeout=2,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except requests.exceptions.RequestException:
+            pass
+        return None
+
+    def get_operational_toggles(self) -> dict:
+        try:
+            resp = requests.get(
+                f"{self.base_url}/operations/toggles",
+                headers=self._get_headers(),
+                timeout=2,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except requests.exceptions.RequestException:
+            pass
+        return dict(self._local_toggles)
+
+    def update_operational_toggles(self, toggles: Dict[str, bool]) -> dict:
+        try:
+            resp = requests.put(
+                f"{self.base_url}/operations/toggles",
+                headers=self._get_headers(),
+                json=toggles,
+                timeout=2,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except requests.exceptions.RequestException:
+            pass
+        self._local_toggles.update(toggles)
+        self._local_toggles["updated_by"] = self.username or "admin_user"
+        self._local_toggles["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.log_audit_event("COMMAND_TOGGLE_UPDATE", f"Updated war-room toggles: {toggles}")
+        return dict(self._local_toggles)
 
     def get_audit_logs(
         self,
         role: Optional[str] = None,
         action: Optional[str] = None,
-    ):
-        """Fetches filterable role-based security and compliance audit trail events."""
+    ) -> List[dict]:
         params: Dict[str, Any] = {}
         if role:
             params["role"] = role
@@ -401,11 +546,11 @@ class MeditrackAPIClient:
         except requests.exceptions.RequestException:
             pass
 
-        random.seed(303)
+        rng = random.Random(303)
         actors = [
             ("admin_user", "ADMIN"),
-            ("dr_rahman", "CLINICIAN"),
-            ("frontdesk_hyd", "RECEPTION"),
+            ("clinician_user", "CLINICIAN"),
+            ("staff_user", "RECEPTION"),
             ("vision_edge_node", "SERVICE_ACCOUNT"),
         ]
         actions = [
@@ -420,18 +565,20 @@ class MeditrackAPIClient:
         logs = []
         base_time = datetime.now()
         for i in range(1, 61):
-            actor, actor_role = random.choice(actors)
-            action_code, detail = random.choice(actions)
-            ts = base_time - timedelta(minutes=i * random.randint(7, 25))
-            logs.append({
-                "event_id": f"AUD-{1000 + i}",
-                "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
-                "actor": actor,
-                "role": actor_role,
-                "action": action_code,
-                "ip_address": f"192.168.1.{random.randint(10, 95)}",
-                "details": detail,
-            })
+            actor, actor_role = rng.choice(actors)
+            action_code, detail = rng.choice(actions)
+            ts = base_time - timedelta(minutes=i * rng.randint(7, 25))
+            logs.append(
+                {
+                    "event_id": f"AUD-{1000 + i}",
+                    "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    "actor": actor,
+                    "role": actor_role,
+                    "action": action_code,
+                    "ip_address": f"192.168.1.{rng.randint(10, 95)}",
+                    "details": detail,
+                }
+            )
         logs = list(self._local_audit_events) + logs
         if role:
             logs = [entry for entry in logs if entry["role"].upper() == role.upper()]
@@ -440,7 +587,6 @@ class MeditrackAPIClient:
         return logs
 
     def update_appointment_status(self, appointment_id: int, new_status: str) -> dict:
-        """Updates an appointment status via PATCH /appointments/{id} with offline fallback."""
         try:
             response = requests.patch(
                 f"{self.base_url}/appointments/{appointment_id}",
@@ -450,6 +596,7 @@ class MeditrackAPIClient:
             )
             if response.status_code == 200:
                 return response.json()
+            return {"error": response.json().get("detail", "Update rejected"), "status": "ERROR"}
         except requests.exceptions.RequestException:
             pass
 
@@ -457,8 +604,27 @@ class MeditrackAPIClient:
         self.log_audit_event("UPDATE_APPOINTMENT", f"Updated appointment #{appointment_id} to {new_status}")
         return {"appointment_id": int(appointment_id), "status": new_status, "mode": "STANDALONE_FALLBACK"}
 
+    def update_invoice_status(self, invoice_id: int, new_status: str) -> dict:
+        if not self.is_admin():
+            return {"error": "Admin privileges required", "status": "FORBIDDEN"}
+        try:
+            response = requests.patch(
+                f"{self.base_url}/invoices/{invoice_id}",
+                headers=self._get_headers(),
+                json={"status": new_status},
+                timeout=2,
+            )
+            if response.status_code == 200:
+                return response.json()
+            return {"error": response.json().get("detail", "Update rejected"), "status": "ERROR"}
+        except requests.exceptions.RequestException:
+            pass
+
+        self._invoice_overrides[int(invoice_id)] = new_status
+        self.log_audit_event("INVOICE_STATUS_UPDATE", f"Updated invoice #{invoice_id} status to {new_status}")
+        return {"invoice_id": int(invoice_id), "status": new_status, "mode": "STANDALONE_FALLBACK"}
+
     def update_claim_status(self, claim_id: int, new_status: str) -> dict:
-        """Adjudicates an insurance claim via PATCH /claims/{id} (Admin RBAC) with offline fallback."""
         if not self.is_admin():
             return {"error": "Admin privileges required", "status": "FORBIDDEN"}
         try:
@@ -470,6 +636,7 @@ class MeditrackAPIClient:
             )
             if response.status_code == 200:
                 return response.json()
+            return {"error": response.json().get("detail", "Update rejected"), "status": "ERROR"}
         except requests.exceptions.RequestException:
             pass
 
@@ -478,7 +645,6 @@ class MeditrackAPIClient:
         return {"claim_id": int(claim_id), "status": new_status, "mode": "STANDALONE_FALLBACK"}
 
     def log_audit_event(self, action: str, details: str) -> dict:
-        """Records an operational compliance event via POST /audit-logs with offline fallback."""
         try:
             response = requests.post(
                 f"{self.base_url}/audit-logs",
@@ -504,7 +670,6 @@ class MeditrackAPIClient:
         return event
 
     def get_metrics_summary(self) -> dict:
-        """Fetches API latency percentiles and persisted audit stats from /metrics/summary."""
         try:
             response = requests.get(
                 f"{self.base_url}/metrics/summary",
@@ -517,7 +682,7 @@ class MeditrackAPIClient:
             pass
 
         return {
-            "version": "v3.0-release",
+            "version": APP_VERSION,
             "total_requests": 0,
             "avg_latency_ms": 14.2,
             "p95_latency_ms": 22.8,

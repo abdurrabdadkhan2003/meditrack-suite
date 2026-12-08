@@ -1,22 +1,28 @@
+import os
+from pathlib import Path
 import subprocess
-import time
+import sys
 
-def reset_database():
+
+def reset_database() -> None:
+    db_dir = Path(__file__).resolve().parent
+    seed_dir = db_dir / "seed"
     print("--- Meditrack Core DB Reset ---")
     print("[*] Environment: DEVELOPMENT (100% Synthetic Data)")
-    time.sleep(1)
 
-    print("[*] Running schema migrations...")
-    # In a real environment, this would run: subprocess.run(["alembic", "upgrade", "head"])
-    print("[-] Migrations applied successfully.")
+    if os.getenv("RUN_ALEMBIC", "0") == "1":
+        print("[*] Running Alembic schema migrations...")
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=db_dir, check=True)
+        print("[-] Migrations applied successfully.")
 
-    print("[*] Seeding synthetic patients and visits...")
-    subprocess.run(["python", "seed/generate_mock_patients.py"])
+    print("[*] Generating synthetic patients, staff, and 2-week updated appointments SQL...")
+    subprocess.run([sys.executable, str(seed_dir / "generate_mock_patients.py")], cwd=db_dir, check=True)
 
-    print("[*] Seeding synthetic billing and claims...")
-    subprocess.run(["python", "seed/generate_mock_billing.py"])
+    print("[*] Generating synthetic billing and claims SQL...")
+    subprocess.run([sys.executable, str(seed_dir / "generate_mock_billing.py")], cwd=db_dir, check=True)
 
-    print("--- Reset Complete! Database is ready for API integration. ---")
+    print("--- Reset Complete! Database seed artifacts are ready for integration. ---")
+
 
 if __name__ == "__main__":
     reset_database()

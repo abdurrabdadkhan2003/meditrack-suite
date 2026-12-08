@@ -1,6 +1,6 @@
 import math
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import numpy as np
 import pandas as pd
@@ -32,7 +32,6 @@ def _generate_synthetic_no_show_dataset(n_samples: int = 800, seed: int = 42) ->
     prior_no_shows = rng.choice([0, 0, 0, 1, 1, 2, 3, 4], size=n_samples)
     sms_sent = rng.choice([0, 1], size=n_samples, p=[0.28, 0.72])
 
-    # Domain-grounded log-odds so GradientBoosting learns meaningful patterns
     logits = (
         -2.35
         + 0.045 * lead_time
@@ -58,18 +57,28 @@ def _generate_synthetic_no_show_dataset(n_samples: int = 800, seed: int = 42) ->
     )
 
 
+def _resolve_dept_code(appt: dict) -> int:
+    dept_val = appt.get("department")
+    if isinstance(dept_val, int):
+        return dept_val % len(DEPARTMENTS)
+    if isinstance(dept_val, str) and dept_val in DEPT_TO_CODE:
+        return DEPT_TO_CODE[dept_val]
+    return int(appt.get("staff_id", 1) or 1) % len(DEPARTMENTS)
+
+
 def _encode_feature_frame(records: List[dict]) -> pd.DataFrame:
     """Converts appointment dicts into the numeric feature matrix expected by the classifier."""
     rows = []
     for rec in records:
-        dept_val = rec.get("department", "General OPD")
-        dept_code = dept_val if isinstance(dept_val, int) else DEPT_TO_CODE.get(dept_val, 0)
+        ts = pd.to_datetime(rec.get("scheduled_time"), errors="coerce")
+        dow = int(rec.get("day_of_week", ts.weekday() if not pd.isna(ts) else 2)) % 7
+        hour = int(rec.get("appointment_hour", ts.hour if not pd.isna(ts) else 10))
         rows.append(
             {
                 "lead_time_days": float(rec.get("lead_time_days", 7)),
-                "day_of_week": int(rec.get("day_of_week", 2)) % 7,
-                "appointment_hour": int(rec.get("appointment_hour", 10)),
-                "department": int(dept_code),
+                "day_of_week": dow,
+                "appointment_hour": hour,
+                "department": _resolve_dept_code(rec),
                 "prior_no_show_count": int(rec.get("prior_no_show_count", 0)),
                 "sms_reminder_sent": int(bool(rec.get("sms_reminder_sent", 1))),
             }
@@ -94,7 +103,7 @@ def _build_live_no_show_dataset(live_appointments: Optional[List[dict]]) -> Opti
                 "lead_time_days": int(appt.get("lead_time_days", (idx % 21) + 1)),
                 "day_of_week": int(ts.weekday()),
                 "appointment_hour": int(ts.hour) if ts.hour else 10,
-                "department": int(appt.get("staff_id", 1)) % len(DEPARTMENTS),
+                "department": _resolve_dept_code(appt),
                 "prior_no_show_count": int(appt.get("prior_no_show_count", idx % 3)),
                 "sms_reminder_sent": int(bool(appt.get("sms_reminder_sent", 1))),
                 "no_show": 1 if status_val == "NO_SHOW" else 0,
@@ -146,7 +155,7 @@ class NoShowRiskClassifier:
         self.brier_score = round(float(brier_score_loss(y_test, y_prob)), 4)
 
         raw_importances = np.mean(
-            [cal.estimator.feature_importances_ for cal in self.model.calibrated_classifiers_],
+            [cast(Any, cal).estimator.feature_importances_ for cal in self.model.calibrated_classifiers_],
             axis=0,
         )
         total = float(np.sum(raw_importances)) or 1.0
@@ -195,11 +204,14 @@ class NoShowRiskClassifier:
             prob_val = round(float(prob), 4)
             tier = self.classify_tier(prob_val)
             sms_flag = int(bool(rec.get("sms_reminder_sent", 1)))
+            dept_name = rec.get("department")
+            if not isinstance(dept_name, str) or dept_name not in DEPT_TO_CODE:
+                dept_name = DEPARTMENTS[_resolve_dept_code(rec)]
             scored.append(
                 {
                     "appointment_id": rec.get("appointment_id"),
                     "patient_id": rec.get("patient_id"),
-                    "department": rec.get("department", "General OPD"),
+                    "department": dept_name,
                     "scheduled_time": rec.get("scheduled_time", ""),
                     "lead_time_days": int(rec.get("lead_time_days", 0)),
                     "prior_no_show_count": int(rec.get("prior_no_show_count", 0)),
@@ -219,10 +231,12 @@ def generate_synthetic_upcoming_appointments(
 ) -> List[dict]:
     """Builds deterministic upcoming synthetic appointments for risk scoring."""
     rng = np.random.default_rng(seed)
-    base = (start_date or datetime(2026, 11, 28, 9, 0, 0)).replace(minute=0, second=0, microsecond=0)
+    base = (start_date or (datetime.now() + timedelta(days=1))).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
     records = []
     for idx in range(1, n_records + 1):
-        day_offset = int(rng.integers(0, 7))
+        day_offset = int(rng.integers(0, 14))
         hour = int(rng.integers(8, 18))
         appt_dt = (base + timedelta(days=day_offset)).replace(hour=hour)
         records.append(
@@ -254,13 +268,24 @@ def _build_footfall_features(day_index: int, dow: int, rolling_7d_avg: float) ->
 
 
 def _build_live_footfall_history(live_appointments: Optional[List[dict]]) -> Optional[pd.DataFrame]:
-    """Aggregates live appointments into daily arrival series if >= 28 distinct days exist."""
+    """Aggregates historical live appointments (<= latest completed day) if >= 28 days exist."""
     if not live_appointments:
         return None
-    dates = pd.to_datetime([a.get("scheduled_time") for a in live_appointments], errors="coerce").dropna()
-    if dates.empty:
+    today = datetime.now().date()
+    hist_dates = []
+    for appt in live_appointments:
+        status_val = str(appt.get("status", "")).upper()
+        ts = pd.to_datetime(appt.get("scheduled_time"), errors="coerce")
+        if pd.isna(ts):
+            continue
+        # Exclude future scheduled bookings from historical arrival counts
+        if status_val == "SCHEDULED" and ts.date() > today:
+            continue
+        hist_dates.append(ts.date())
+
+    if not hist_dates:
         return None
-    daily = pd.Series(dates).dt.date.value_counts().sort_index()
+    daily = pd.Series(hist_dates).value_counts().sort_index()
     if len(daily) < 28:
         return None
     rows = [
@@ -268,12 +293,14 @@ def _build_live_footfall_history(live_appointments: Optional[List[dict]]) -> Opt
         for idx, (dt, cnt) in enumerate(daily.items())
     ]
     df = pd.DataFrame(rows)
-    df["rolling_7d_avg"] = df["arrivals"].rolling(window=7, min_periods=1).mean().shift(1).fillna(df["arrivals"].iloc[0])
+    df["rolling_7d_avg"] = (
+        df["arrivals"].rolling(window=7, min_periods=1).mean().shift(1).fillna(df["arrivals"].iloc[0])
+    )
     return df
 
 
 class FootfallStaffingForecaster:
-    """RandomForest 7-day patient footfall forecaster with 95% confidence bounds."""
+    """RandomForest multi-day patient footfall forecaster with 95% confidence bounds."""
 
     def __init__(self, random_state: int = 42, live_appointments: Optional[List[dict]] = None):
         self.random_state = random_state
@@ -291,7 +318,7 @@ class FootfallStaffingForecaster:
 
     def _generate_historical_footfall(self, n_days: int = 90) -> pd.DataFrame:
         rng = np.random.default_rng(self.random_state)
-        end_date = datetime(2026, 11, 27).date()
+        end_date = datetime.now().date()
         start_date = end_date - timedelta(days=n_days - 1)
         dow_effect = {0: 14, 1: 11, 2: 9, 3: 10, 4: 6, 5: -16, 6: -24}
 
@@ -304,7 +331,9 @@ class FootfallStaffingForecaster:
             rows.append({"date": cur_date, "day_index": idx, "day_of_week": dow, "arrivals": arrivals})
 
         df = pd.DataFrame(rows)
-        df["rolling_7d_avg"] = df["arrivals"].rolling(window=7, min_periods=1).mean().shift(1).fillna(df["arrivals"].iloc[0])
+        df["rolling_7d_avg"] = (
+            df["arrivals"].rolling(window=7, min_periods=1).mean().shift(1).fillna(df["arrivals"].iloc[0])
+        )
         return df
 
     def _fit(self, live_appointments: Optional[List[dict]] = None) -> None:
@@ -325,16 +354,16 @@ class FootfallStaffingForecaster:
         )
         targets = df["arrivals"].to_numpy(dtype=float)
 
-        split_idx = len(df) - 14
+        split_idx = max(14, len(df) - 14)
         X_train, X_val = features[:split_idx], features[split_idx:]
         y_train, y_val = targets[:split_idx], targets[split_idx:]
 
         self.model.fit(X_train, y_train)
-        val_preds = self.model.predict(X_val)
-        self.mae = round(float(mean_absolute_error(y_val, val_preds)), 2)
-        self.residual_std = float(np.std(y_val - val_preds, ddof=1)) if len(y_val) > 1 else 3.0
+        if len(X_val) > 0:
+            val_preds = self.model.predict(X_val)
+            self.mae = round(float(mean_absolute_error(y_val, val_preds)), 2)
+            self.residual_std = float(np.std(y_val - val_preds, ddof=1)) if len(y_val) > 1 else 3.0
 
-        # Refit on full 90-day window for forward forecasting
         self.model.fit(features, targets)
 
     @staticmethod
@@ -350,8 +379,12 @@ class FootfallStaffingForecaster:
             return "09:30 - 11:30"
         return "10:00 - 12:00"
 
-    def forecast_next_7_days(self, start_date: Optional[datetime] = None) -> List[dict]:
-        """Generates 7-day daily arrivals, 95% confidence intervals, peak windows, and staffing."""
+    def forecast_next_7_days(
+        self,
+        start_date: Optional[datetime] = None,
+        horizon_days: int = 7,
+    ) -> List[dict]:
+        """Generates 7-to-14-day daily arrivals, 95% confidence intervals, peak windows, and staffing."""
         last_hist_date = self.history_df["date"].iloc[-1]
         base_date = start_date.date() if isinstance(start_date, datetime) else (last_hist_date + timedelta(days=1))
         recent_arrivals = list(self.history_df["arrivals"].tail(7).astype(float))
@@ -359,7 +392,7 @@ class FootfallStaffingForecaster:
         z_95 = float(stats.norm.ppf(0.975))
 
         forecasts = []
-        for offset in range(7):
+        for offset in range(max(1, min(horizon_days, 14))):
             cur_date = base_date + timedelta(days=offset)
             dow = cur_date.weekday()
             rolling_avg = float(np.mean(recent_arrivals[-7:]))
@@ -436,7 +469,7 @@ def build_overbooking_schedule(
     avg_no_show_rate: float,
     room_capacity: int = 85,
 ) -> List[dict]:
-    """Builds a 7-day overbooking buffer plan aligned with predicted daily footfall."""
+    """Builds a multi-day overbooking buffer plan aligned with predicted daily footfall."""
     schedule = []
     for day in forecast_days:
         rec = recommend_overbooking_slots(
@@ -494,13 +527,15 @@ def compute_model_drift_report(
     if len(arrivals) >= 28:
         ref_window = arrivals[:-14]
         recent_window = arrivals[-14:]
-        ks_stat, ks_pval = stats.ks_2samp(ref_window, recent_window)
+        ks_res = stats.ks_2samp(ref_window, recent_window)
+        ks_stat, ks_pval = float(ks_res[0]), float(ks_res[1])
     else:
         ks_stat, ks_pval = 0.0, 1.0
 
     if scored_appointments and len(classifier._ref_lead_times) > 0:
         cur_leads = np.array([float(r.get("lead_time_days", 7)) for r in scored_appointments])
-        lead_ks, lead_pval = stats.ks_2samp(classifier._ref_lead_times, cur_leads)
+        lead_res = stats.ks_2samp(classifier._ref_lead_times, cur_leads)
+        lead_ks, lead_pval = float(lead_res[0]), float(lead_res[1])
     else:
         lead_ks, lead_pval = 0.0, 1.0
 
@@ -518,21 +553,35 @@ def compute_model_drift_report(
     }
 
 
+def _select_appointments_to_score(live_appointments: Optional[List[dict]]) -> List[dict]:
+    if live_appointments:
+        scheduled = [
+            appt for appt in live_appointments
+            if str(appt.get("status", "")).upper() == "SCHEDULED"
+        ]
+        if scheduled:
+            return scheduled[:100]
+    return generate_synthetic_upcoming_appointments(n_records=60, seed=42)
+
+
 def run_predictive_pipeline(
     room_capacity: int = 85,
     live_appointments: Optional[List[dict]] = None,
+    horizon_days: int = 7,
 ) -> dict:
     """Executes all ML forecasting, no-show scoring, drift diagnostics, and overbooking engines."""
     classifier = NoShowRiskClassifier(random_state=42, live_appointments=live_appointments)
     forecaster = FootfallStaffingForecaster(random_state=42, live_appointments=live_appointments)
 
-    upcoming_appts = generate_synthetic_upcoming_appointments(n_records=60, seed=42)
+    upcoming_appts = _select_appointments_to_score(live_appointments)
     scored_appts = classifier.score_appointments(upcoming_appts)
     avg_ns_prob = float(np.mean([row["no_show_probability"] for row in scored_appts])) if scored_appts else 0.12
 
-    forecast_7d = forecaster.forecast_next_7_days()
+    forecast_horizon = forecaster.forecast_next_7_days(horizon_days=horizon_days)
     actuals_14d = forecaster.get_recent_actuals(days=14)
-    overbooking_7d = build_overbooking_schedule(forecast_7d, avg_no_show_rate=avg_ns_prob, room_capacity=room_capacity)
+    overbooking_horizon = build_overbooking_schedule(
+        forecast_horizon, avg_no_show_rate=avg_ns_prob, room_capacity=room_capacity
+    )
     drift_report = compute_model_drift_report(classifier, forecaster, scored_appointments=scored_appts)
 
     tier_counts = {"LOW": 0, "MEDIUM": 0, "HIGH": 0}
@@ -544,19 +593,22 @@ def run_predictive_pipeline(
             "no_show_roc_auc": classifier.roc_auc,
             "brier_score": classifier.brier_score,
             "footfall_mae": forecaster.mae,
-            "projected_7d_arrivals": sum(day["predicted_arrivals"] for day in forecast_7d),
+            "projected_7d_arrivals": sum(day["predicted_arrivals"] for day in forecast_horizon[:7]),
+            "projected_horizon_arrivals": sum(day["predicted_arrivals"] for day in forecast_horizon),
             "avg_no_show_probability": round(avg_ns_prob, 4),
-            "total_recommended_overbook_slots": sum(item["recommended_overbook_slots"] for item in overbooking_7d),
+            "total_recommended_overbook_slots": sum(
+                item["recommended_overbook_slots"] for item in overbooking_horizon
+            ),
         },
         "drift_report": drift_report,
         "feature_importances": classifier.get_feature_importances(),
         "actuals_14d": actuals_14d,
-        "daily_forecast": forecast_7d,
+        "daily_forecast": forecast_horizon,
         "no_show_summary": {
             "total_scored": len(scored_appts),
             "tier_counts": tier_counts,
             "avg_no_show_probability": round(avg_ns_prob, 4),
         },
         "scored_appointments": scored_appts,
-        "overbooking_recommendations": overbooking_7d,
+        "overbooking_recommendations": overbooking_horizon,
     }

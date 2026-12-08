@@ -26,10 +26,10 @@ down:
 
 # Remove Python caches, pytest artifacts, and coverage files
 clean:
-	find . -type d -name "__pycache__" -prune -exec rm -rf {} +
-	find . -type d -name ".pytest_cache" -prune -exec rm -rf {} +
+	find . -path './.venv' -prune -o -type d -name "__pycache__" -exec rm -rf {} +
+	find . -path './.venv' -prune -o -type d -name ".pytest_cache" -exec rm -rf {} +
 	rm -rf .coverage htmlcov .mypy_cache
-	find . -type f -name "*.pyc" -delete
+	find . -path './.venv' -prune -o -type f -name "*.pyc" -delete
 
 # Launch the Streamlit BI Portal locally
 dashboard:

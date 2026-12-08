@@ -8,64 +8,120 @@ import cv2
 import requests
 from ultralytics import YOLO
 
-from analytics_aggregator import aggregate_vision_analytics, append_vision_telemetry_row
+from analytics_aggregator import (
+    MODULE_DIR,
+    aggregate_vision_analytics,
+    append_vision_telemetry_row,
+)
 from zone_analytics import ClinicZoneAnalytics
 
+DEFAULT_MODEL_PATH = os.path.join(MODULE_DIR, "yolov8n.pt")
+DEFAULT_SOURCE_PATH = os.path.join(MODULE_DIR, "data", "synthetic_clinic.mp4")
 
-def sync_telemetry_to_api(api_url: Optional[str], metrics: dict) -> bool:
-    """Posts a live YOLOv8 telemetry snapshot to Clinic Ops API /visits endpoint."""
-    if not api_url:
-        return False
-    try:
-        auth_resp = requests.post(
-            f"{api_url}/login",
-            data={"username": "admin_user", "password": "admin123"},
-            timeout=2,
-        )
-        if auth_resp.status_code != 200:
+
+class VisionAPISession:
+    """Caches JWT Bearer tokens across sync cycles and re-authenticates only on expiry."""
+
+    def __init__(self, api_url: Optional[str], patient_id: int = 1):
+        self.api_url = api_url.rstrip("/") if api_url else None
+        self.patient_id = patient_id
+        self.username = os.getenv("VISION_API_USER", "admin_user")
+        self.password = os.getenv("VISION_API_PASSWORD", "admin123")
+        self._token: Optional[str] = None
+
+    def _authenticate(self) -> Optional[str]:
+        if not self.api_url:
+            return None
+        try:
+            resp = requests.post(
+                f"{self.api_url}/login",
+                data={"username": self.username, "password": self.password},
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                self._token = resp.json().get("access_token")
+                return self._token
+        except requests.exceptions.RequestException:
+            pass
+        return None
+
+    def push_metrics(self, metrics: dict) -> bool:
+        if not self.api_url:
             return False
-        token = auth_resp.json().get("access_token")
+        token = self._token or self._authenticate()
+        if not token:
+            return False
+
         entries = int(metrics["total_footfall"])
         occupancy = int(metrics["current_occupancy"])
-        exits = max(0, entries - occupancy)
+        exits = max(int(metrics.get("total_exits", 0)), max(0, entries - occupancy))
         note = (
             f"Entries:{entries} | Exits:{exits} | "
             f"Occ:{occupancy} | AvgWait:{metrics['avg_wait_seconds']}s"
         )
-        vis_resp = requests.post(
-            f"{api_url}/visits",
-            headers={"Authorization": f"Bearer {token}"},
-            json={
-                "patient_id": 1,
-                "visit_date": datetime.now().isoformat(),
-                "reason_for_visit": "VISION_AUTO_TELEMETRY",
-                "notes": note,
-            },
-            timeout=2,
-        )
-        return vis_resp.status_code == 201
-    except requests.exceptions.RequestException:
-        return False
+        payload = {
+            "patient_id": self.patient_id,
+            "visit_date": datetime.now().isoformat(),
+            "reason_for_visit": "VISION_AUTO_TELEMETRY",
+            "notes": note,
+        }
+        try:
+            vis_resp = requests.post(
+                f"{self.api_url}/visits",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+                timeout=3,
+            )
+            if vis_resp.status_code == 401:
+                token = self._authenticate()
+                if not token:
+                    return False
+                vis_resp = requests.post(
+                    f"{self.api_url}/visits",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json=payload,
+                    timeout=3,
+                )
+            return vis_resp.status_code == 201
+        except requests.exceptions.RequestException:
+            return False
 
 
-def _flush_snapshot(analytics: ClinicZoneAnalytics, api_url: Optional[str]) -> dict:
+def sync_telemetry_to_api(api_url: Optional[str], metrics: dict) -> bool:
+    """Posts a live YOLOv8 telemetry snapshot to Clinic Ops API /visits endpoint."""
+    return VisionAPISession(api_url).push_metrics(metrics)
+
+
+def _flush_snapshot(
+    analytics: ClinicZoneAnalytics,
+    api_session: VisionAPISession,
+) -> dict:
     metrics = analytics.get_metrics()
     entries = int(metrics["total_footfall"])
     occupancy = int(metrics["current_occupancy"])
+    exits = max(int(metrics.get("total_exits", 0)), max(0, entries - occupancy))
     append_vision_telemetry_row(
         entries=entries,
-        exits=max(0, entries - occupancy),
+        exits=exits,
         occupancy=occupancy,
         dwell_sec=float(metrics["avg_wait_seconds"]),
     )
-    sync_telemetry_to_api(api_url, metrics)
+    api_session.push_metrics(metrics)
     return metrics
 
 
+def _resolve_source(source: str) -> str:
+    if source == "0" or os.path.exists(source):
+        return source
+    rel = os.path.join(MODULE_DIR, source)
+    return rel if os.path.exists(rel) else source
+
+
 def _open_capture(source: str):
-    if source != "0" and os.path.exists(source):
-        print(f"[INFO] Reading video stream: {source}")
-        return cv2.VideoCapture(source)
+    resolved = _resolve_source(source)
+    if resolved != "0" and os.path.exists(resolved):
+        print(f"[INFO] Reading video stream: {resolved}")
+        return cv2.VideoCapture(resolved)
     print("[INFO] Using live webcam feed...")
     return cv2.VideoCapture(0)
 
@@ -80,11 +136,12 @@ def run_vision_pipeline(
     headless: bool = False,
     sync_interval_sec: float = 5.0,
     max_frames: Optional[int] = None,
-    source: str = "data/synthetic_clinic.mp4",
+    source: str = DEFAULT_SOURCE_PATH,
     api_url: Optional[str] = None,
 ):
     print("--- Checklife Vision PoC: ROI & Dwell Time Engine ---")
-    model = YOLO("yolov8n.pt")
+    model_path = DEFAULT_MODEL_PATH if os.path.exists(DEFAULT_MODEL_PATH) else "yolov8n.pt"
+    model = YOLO(model_path)
     cap = _open_capture(source)
     success, first_frame = cap.read()
     if not success:
@@ -101,6 +158,8 @@ def run_vision_pipeline(
     analytics = ClinicZoneAnalytics(line_y=int(h * 0.40), waiting_zone_polygon=waiting_polygon)
 
     target_api = api_url or os.getenv("API_URL")
+    patient_id = int(os.getenv("VISION_PATIENT_ID", "1"))
+    api_session = VisionAPISession(target_api, patient_id=patient_id)
     last_sync = time.time()
     frame_idx = 0
 
@@ -117,7 +176,7 @@ def run_vision_pipeline(
         analytics.process_detections(boxes, track_ids)
 
         if time.time() - last_sync >= sync_interval_sec:
-            _flush_snapshot(analytics, target_api)
+            _flush_snapshot(analytics, api_session)
             last_sync = time.time()
 
         if not headless:
@@ -130,7 +189,7 @@ def run_vision_pipeline(
     if not headless:
         cv2.destroyAllWindows()
 
-    final_metrics = _flush_snapshot(analytics, target_api)
+    final_metrics = _flush_snapshot(analytics, api_session)
     hourly_summary = aggregate_vision_analytics()
     print("Final Session Metrics:", final_metrics)
     print("Peak Congestion Summary:", hourly_summary["overall_metrics"])
@@ -141,7 +200,7 @@ def _parse_args():
     parser.add_argument("--headless", action="store_true", help="Run without GUI imshow window")
     parser.add_argument("--sync-interval", type=float, default=5.0, help="Seconds between CSV/API telemetry syncs")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional frame limit before exiting")
-    parser.add_argument("--source", type=str, default="data/synthetic_clinic.mp4", help="Video file or '0' for webcam")
+    parser.add_argument("--source", type=str, default=DEFAULT_SOURCE_PATH, help="Video file or '0' for webcam")
     parser.add_argument("--api-url", type=str, default=None, help="Clinic Ops API base URL")
     return parser.parse_args()
 

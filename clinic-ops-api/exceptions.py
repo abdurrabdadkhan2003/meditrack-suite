@@ -20,3 +20,14 @@ async def resource_not_found_handler(request: Request, exc: Exception) -> JSONRe
             "message": message,
         },
     )
+
+
+async def integrity_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    detail = str(getattr(exc, "orig", exc))
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "error": "Database Constraint Violation",
+            "message": detail[:300],
+        },
+    )
